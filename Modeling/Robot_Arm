@@ -1,473 +1,232 @@
 """
-2-link (2-servo) planar robot arm with a gripper that can pick up a payload.
+Python code to calculate the COG of the robot arm
 
-Models:
-  * Forward / inverse kinematics of the gripper tool point
-  * Center of gravity (COG) of the whole robot and of the moving arm,
-    updated automatically when the gripper grabs or releases an object
-  * Joint torques (gravity + inertia + Coriolis/centrifugal) the servos must supply
-  * A pick-and-place simulation with smooth (quintic) joint trajectories,
-    servo torque/speed checks, a base tipping check, and an animation
+Controls (click on the plot window first so it has keyboard focus):
+  Up / Down     rotate the end point (theta) by +/- 0.5 deg
+  Left / Right  shorten / extend the reach (r) by 0.25 in
+  Space         toggle holding a payload (adds/removes W_PAYLOAD at the gripper)
+  Esc           quit
 
-Frame: the arm moves in a vertical plane. x = horizontal, y = up, gravity is -y.
-The shoulder servo sits at the origin (on the base).
-  q1 = shoulder angle, measured from the +x axis
-  q2 = elbow angle, measured relative to link 1 (0 = arm straight)
-Units are SI: m, kg, s, rad, N*m.  (Servo datasheets often use kg*cm: 1 N*m = 10.2 kg*cm)
+Requires: matplotlib  
+pyserial if connected to Arduino
+
+(pip install matplotlib pyserial)
+"""
+import os
+import platform
+import math
+import matplotlib.pyplot as plt
+
+if "microsoft" in platform.uname().release.lower():
+    os.environ["DISPLAY"] = ":0"
+
+#Connecting to the Arduino
+USE_SERIAL = False            #Set to True once connected to Arduino
+ARDUINO_PORT = "COM3"
+BAUD = 115200 #Check ts, if doesn't work, increase 
+
+#Lengths of links in inches. 
+L1 = 6.0                                        #Length of first link - base to servo 2
+L2 = 1 + 15 / 32                                #Length of servo 
+L3 = 14 + 5 / 16                                #Length of third link - servo 2 to gripper
+L12 = math.hypot(L1, L2)                
+PHI = math.atan(L2 / L1)
+R_MAX = L12 + L3                                #Maximum distance from base to gripper
+R_MIN = math.sqrt((L3 - L1) ** 2 + L2 ** 2)     #Minimum distance from base to gripper 
+
+#Weights of everything
+W_LINK1 = 0.114                                   # first link, the L-shaped bracket (L1 + L2)
+W_LINK2 = 0.245                                   # second link (L3)
+W_SERVO1 = 0.201                                  # servo at the base pivot
+W_SERVO2 = 0.201                                  # servo at the joint between the two links
+W_GRIPPER = 0.488                               # gripper at the end of L3
+W_PAYLOAD = 1.0                                 # object being held (toggled with Space)
+
+
+"""
+# ---------------- Degree-based math helpers (like MATLAB's sind, acosd...) ----------------
+def sind(a): return math.sin(math.radians(a))
+def cosd(a): return math.cos(math.radians(a))
+def asind(v): return math.degrees(math.asin(v))
+def atan2d(y, x): return math.degrees(math.atan2(y, x))
+def acosd(v): return math.degrees(math.acos(max(-1.0, min(1.0, v))))  # clipped against rounding
 """
 
-from dataclasses import dataclass
-from typing import Optional
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
-
-G = 9.81
-NM_TO_KGCM = 1 / 0.0980665
-
-
-# ----------------------------------------------------------------------------
-# Hardware description
-# ----------------------------------------------------------------------------
-@dataclass
-class Servo:
-    name: str
-    mass: float                    # kg
-    stall_torque: float            # N*m (from datasheet, at your supply voltage)
-    max_speed: float               # rad/s (datasheet "0.17 s/60deg" -> deg2rad(60)/0.17)
-    min_angle: float = -np.pi / 2  # rad, in the arm frame, within (-pi, pi]
-    max_angle: float = np.pi / 2
+def solve_arm(r, theta):
+    """Same kinematics as the MATLAB code. Points are in the math frame (y up)."""
+    c = (r ** 2 + L12 ** 2 - L3 ** 2) / (2 * r * L12) 
+    theta1 = theta + PHI + math.acos(max(-1.0, min(1.0, c)))
+    corner = (L1 * math.cos(theta1), L1 * math.sin(theta1))                # end of L1 (bend in bracket)
+    elbow = (L12 * math.cos(theta1-PHI), L12 * math.sin(theta1 - PHI))  # end of L2 = joint to L3
+    end = (r * math.cos(theta), r * math.sin(theta))
+    theta2 = math.atan2(end[1] - elbow[1], end[0] - elbow[0])
+    return theta1, theta2, corner, elbow, end
+    
+    
+    """
+    theta1 = theta + PHI + acosd((r ** 2 + L12 ** 2 - L3 ** 2) / (2 * r * L12))
+    corner = (L1 * cosd(theta1), L1 * sind(theta1))                # end of L1 (bend in bracket)
+    elbow = (L12 * cosd(theta1 - PHI), L12 * sind(theta1 - PHI))  # end of L2 = joint to L3
+    end = (r * cosd(theta), r * sind(theta))
+    theta2 = atan2d(end[1] - elbow[1], end[0] - elbow[0])
+    return theta1, theta2, corner, elbow, end
+    """
 
 
-@dataclass
-class Link:
-    length: float                  # m, joint axis to joint axis
-    mass: float                    # kg, structure only (servos counted separately)
-    com: Optional[float] = None    # m from the proximal joint; default = middle
-
-    def __post_init__(self):
-        if self.com is None:
-            self.com = self.length / 2
+def servo_angles(theta1, theta2):
+    return theta1 + (math.pi/4), theta2 + (5*math.pi/4) - theta1
 
 
-@dataclass
-class Gripper:
-    mass: float                    # kg, including its own small servo
-    com_offset: float              # m past the end of link 2 where the gripper's COG is
-    grip_offset: float             # m past the end of link 2 where a held object's COG sits
+def weighted_average(parts):
+    total = sum(w for w, _ in parts)
+    cx = sum(w * p[0] for w, p in parts) / total
+    cy = sum(w * p[1] for w, p in parts) / total
+    return (cx, cy), total
 
 
-@dataclass
-class Payload:
-    mass: float                    # kg
-    name: str = "object"
+def center_of_gravity(corner, elbow, end, holding):
+    """CG of the whole arm and of the moving parts only (everything except servo 1).
+    The bracket's weight is split between its two legs in proportion to their lengths,
+    with each leg's share at that leg's midpoint."""
+    w_leg1 = W_LINK1 * L1 / (L1 + L2)
+    w_leg2 = W_LINK1 * L2 / (L1 + L2)
+    leg1_mid = (corner[0] / 2, corner[1] / 2)
+    leg2_mid = ((corner[0] + elbow[0]) / 2, (corner[1] + elbow[1]) / 2)
+    f = 0.5
+    link2_cg = (elbow[0] + f * (end[0] - elbow[0]), elbow[1] + f * (end[1] - elbow[1]))
 
-
-def _lump(parts):
-    """Combine (mass, distance_from_joint, own_inertia) parts that lie along one
-    link into a single rigid body. Returns total mass, COM distance, inertia about COM."""
-    m = sum(p[0] for p in parts)
-    if m == 0:
-        return 0.0, 0.0, 0.0
-    lc = sum(p[0] * p[1] for p in parts) / m
-    inertia = sum(p[2] + p[0] * (p[1] - lc) ** 2 for p in parts)
-    return m, lc, inertia
-
-
-# ----------------------------------------------------------------------------
-# The arm
-# ----------------------------------------------------------------------------
-class TwoLinkArm:
-    def __init__(self, link1, link2, shoulder, elbow, gripper,
-                 base_mass=0.0, base_half_width=None):
-        self.link1, self.link2 = link1, link2
-        self.shoulder, self.elbow = shoulder, elbow
-        self.gripper = gripper
-        self.base_mass = base_mass              # kg, base plate/electronics (not moving)
-        self.base_half_width = base_half_width  # m, footprint half-width for tipping check
-        self.payload: Optional[Payload] = None
-        self.q = np.array([np.pi / 2, 0.0])
-
-    # ---------------- gripper actions ----------------
-    def grab(self, payload: Payload):
-        """Close the gripper on an object: its mass is now carried by the arm."""
-        self.payload = payload
-
-    def release(self):
-        """Open the gripper: the object's mass is removed from the arm."""
-        dropped, self.payload = self.payload, None
-        return dropped
-
-    @property
-    def payload_mass(self):
-        return self.payload.mass if self.payload else 0.0
-
-    @property
-    def tool_length(self):
-        """Distance from the elbow axis to the gripping point."""
-        return self.link2.length + self.gripper.grip_offset
-
-    # ---------------- kinematics ----------------
-    def _q(self, q):
-        return self.q if q is None else np.asarray(q, float)
-
-    def joint_positions(self, q=None):
-        """Returns base, elbow, wrist (end of link 2), and tool (grip point) xy."""
-        q1, q2 = self._q(q)
-        u1 = np.array([np.cos(q1), np.sin(q1)])
-        u2 = np.array([np.cos(q1 + q2), np.sin(q1 + q2)])
-        base = np.zeros(2)
-        elbow = self.link1.length * u1
-        wrist = elbow + self.link2.length * u2
-        tool = elbow + self.tool_length * u2
-        return base, elbow, wrist, tool
-
-    def forward_kinematics(self, q=None):
-        return self.joint_positions(q)[3]
-
-    def jacobian(self, q=None):
-        """Maps joint velocities to tool-point velocity: v = J @ qd."""
-        q1, q2 = self._q(q)
-        l1, l2 = self.link1.length, self.tool_length
-        s1, c1 = np.sin(q1), np.cos(q1)
-        s12, c12 = np.sin(q1 + q2), np.cos(q1 + q2)
-        return np.array([[-l1 * s1 - l2 * s12, -l2 * s12],
-                         [l1 * c1 + l2 * c12, l2 * c12]])
-
-    def within_limits(self, q, tol=1e-9):
-        return (self.shoulder.min_angle - tol <= q[0] <= self.shoulder.max_angle + tol and
-                self.elbow.min_angle - tol <= q[1] <= self.elbow.max_angle + tol)
-
-    def inverse_kinematics(self, x, y, elbow_up=True):
-        """Joint angles that put the grip point at (x, y). Both solutions are
-        computed; ones outside servo limits are dropped; then the elbow-up
-        (or elbow-down) one is chosen."""
-        l1, l2 = self.link1.length, self.tool_length
-        c2 = (x * x + y * y - l1 ** 2 - l2 ** 2) / (2 * l1 * l2)
-        if abs(c2) > 1 + 1e-9:
-            raise ValueError(f"Target ({x:.3f}, {y:.3f}) is out of reach "
-                             f"(reach is {abs(l1 - l2):.3f} to {l1 + l2:.3f} m)")
-        c2 = np.clip(c2, -1.0, 1.0)
-        candidates = []
-        for s2 in (np.sqrt(1 - c2 ** 2), -np.sqrt(1 - c2 ** 2)):
-            q2 = np.arctan2(s2, c2)
-            q1 = np.arctan2(y, x) - np.arctan2(l2 * s2, l1 + l2 * c2)
-            q1 = (q1 + np.pi) % (2 * np.pi) - np.pi          # wrap to (-pi, pi]
-            q = np.array([q1, q2])
-            if self.within_limits(q):
-                candidates.append(q)
-        if not candidates:
-            raise ValueError(f"Target ({x:.3f}, {y:.3f}) is reachable but not within servo limits")
-        elbow_height = lambda q: np.sin(q[0])
-        return max(candidates, key=elbow_height) if elbow_up else min(candidates, key=elbow_height)
-
-    # ---------------- mass properties / COG ----------------
-    def mass_points(self, q=None):
-        """Every mass in the system as (name, mass, xy position)."""
-        q1, q2 = self._q(q)
-        u1 = np.array([np.cos(q1), np.sin(q1)])
-        u2 = np.array([np.cos(q1 + q2), np.sin(q1 + q2)])
-        elbow = self.link1.length * u1
-        l2 = self.link2.length
-        pts = [
-            ("base + shoulder servo", self.base_mass + self.shoulder.mass, np.zeros(2)),
-            ("link 1", self.link1.mass, self.link1.com * u1),
-            ("elbow servo", self.elbow.mass, elbow),
-            ("link 2", self.link2.mass, elbow + self.link2.com * u2),
-            ("gripper", self.gripper.mass, elbow + (l2 + self.gripper.com_offset) * u2),
-        ]
-        if self.payload:
-            pts.append((self.payload.name, self.payload.mass,
-                        elbow + (l2 + self.gripper.grip_offset) * u2))
-        return pts
-
-    def center_of_gravity(self, q=None, include_base=True):
-        """COG xy and total mass. include_base=False gives the COG of only the
-        moving parts (arm + gripper + payload)."""
-        pts = self.mass_points(q)
-        if not include_base:
-            pts = pts[1:]
-        total = sum(m for _, m, _ in pts)
-        cog = sum(m * p for _, m, p in pts) / total
-        return cog, total
-
-    def is_stable(self, q=None):
-        """True if the whole-robot COG lies over the base footprint (won't tip)."""
-        if self.base_half_width is None:
-            return True
-        cog, _ = self.center_of_gravity(q)
-        return abs(cog[0]) <= self.base_half_width
-
-    def _bodies(self):
-        """Lump everything into two rigid bodies for the dynamics.
-        Body 1 = link 1 + elbow servo. Body 2 = link 2 + gripper + payload.
-        Links are thin rods (I = mL^2/12); servo, gripper, payload are point masses."""
-        l1, l2 = self.link1.length, self.link2.length
-        body1 = _lump([
-            (self.link1.mass, self.link1.com, self.link1.mass * l1 ** 2 / 12),
-            (self.elbow.mass, l1, 0.0),
-        ])
-        body2 = _lump([
-            (self.link2.mass, self.link2.com, self.link2.mass * l2 ** 2 / 12),
-            (self.gripper.mass, l2 + self.gripper.com_offset, 0.0),
-            (self.payload_mass, l2 + self.gripper.grip_offset, 0.0),
-        ])
-        return body1, body2
-
-    # ---------------- dynamics ----------------
-    def inverse_dynamics(self, q, qd, qdd):
-        """Servo torques needed for motion (q, qd, qdd):  tau = M(q) qdd + C(q, qd) + G(q)."""
-        (m1, lc1, I1), (m2, lc2, I2) = self._bodies()
-        l1 = self.link1.length
-        q1, q2 = q
-        qd1, qd2 = qd
-        c2, s2 = np.cos(q2), np.sin(q2)
-
-        M = np.array([
-            [I1 + I2 + m1 * lc1 ** 2 + m2 * (l1 ** 2 + lc2 ** 2 + 2 * l1 * lc2 * c2),
-             I2 + m2 * (lc2 ** 2 + l1 * lc2 * c2)],
-            [I2 + m2 * (lc2 ** 2 + l1 * lc2 * c2),
-             I2 + m2 * lc2 ** 2],
-        ])
-        h = m2 * l1 * lc2 * s2
-        C = np.array([-h * (2 * qd1 * qd2 + qd2 ** 2), h * qd1 ** 2])
-        Gv = np.array([
-            (m1 * lc1 + m2 * l1) * G * np.cos(q1) + m2 * lc2 * G * np.cos(q1 + q2),
-            m2 * lc2 * G * np.cos(q1 + q2),
-        ])
-        return M @ np.asarray(qdd) + C + Gv
-
-    def holding_torque(self, q=None):
-        """Static torque to hold a pose. Note: shoulder torque = moving weight *
-        horizontal distance of the moving COG from the shoulder."""
-        return self.inverse_dynamics(self._q(q), [0, 0], [0, 0])
-
-    def static_report(self, q=None, label=""):
-        q = self._q(q)
-        cog, total = self.center_of_gravity(q)
-        cog_arm, m_arm = self.center_of_gravity(q, include_base=False)
-        tau = self.holding_torque(q)
-        tool = self.forward_kinematics(q)
-        print(f"\n--- {label} ---")
-        print(f"  joints        : q1 = {np.degrees(q[0]):6.1f} deg, q2 = {np.degrees(q[1]):6.1f} deg")
-        print(f"  grip point    : ({tool[0]:.3f}, {tool[1]:.3f}) m")
-        print(f"  payload       : {self.payload_mass * 1000:.0f} g")
-        print(f"  COG whole     : ({cog[0]:.4f}, {cog[1]:.4f}) m, total mass {total:.3f} kg")
-        print(f"  COG moving arm: ({cog_arm[0]:.4f}, {cog_arm[1]:.4f}) m, moving mass {m_arm:.3f} kg")
-        print(f"  holding torque: shoulder {tau[0]:.3f} N*m ({tau[0] * NM_TO_KGCM:.2f} kg*cm), "
-              f"elbow {tau[1]:.3f} N*m ({tau[1] * NM_TO_KGCM:.2f} kg*cm)")
-        if self.base_half_width is not None:
-            print(f"  stable on base: {'yes' if self.is_stable(q) else 'NO - will tip!'}")
-
-
-# ----------------------------------------------------------------------------
-# Trajectory planning and simulation
-# ----------------------------------------------------------------------------
-def quintic(q0, qf, T, t):
-    """Smooth joint-space move with zero velocity and acceleration at both ends."""
-    q0, qf = np.asarray(q0, float), np.asarray(qf, float)
-    s = np.clip(np.asarray(t) / T, 0, 1)[:, None]
-    dq = qf - q0
-    pos = q0 + dq * (10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5)
-    vel = dq * (30 * s ** 2 - 60 * s ** 3 + 30 * s ** 4) / T
-    acc = dq * (60 * s - 180 * s ** 2 + 120 * s ** 3) / T ** 2
-    return pos, vel, acc
-
-
-def simulate_task(arm, waypoints, dt=0.02):
-    """Run a sequence of moves. Each waypoint is a dict:
-         xy       : (x, y) grip-point target in metres
-         T        : move duration in seconds
-         action   : optional 'grab' or 'release', done on arrival
-         payload  : Payload object (needed for 'grab')
-         elbow_up : optional, default True
-    Returns a log of time, joint states, torques, COG and object position."""
-    log = {k: [] for k in ("t", "q", "qd", "tau", "cog", "cog_arm", "held", "obj")}
-    grab_wps = [wp for wp in waypoints if wp.get("action") == "grab"]
-    obj_xy = np.array(grab_wps[0]["xy"], float) if grab_wps else np.full(2, np.nan)
-    t_offset = 0.0
-
-    for i, wp in enumerate(waypoints):
-        q_start = arm.q.copy()
-        q_goal = arm.inverse_kinematics(*wp["xy"], elbow_up=wp.get("elbow_up", True))
-        T = wp["T"]
-        ts = np.linspace(0, T, max(2, int(round(T / dt)) + 1))
-        q, qd, qdd = quintic(q_start, q_goal, T, ts)
-
-        for k in range(0 if i == 0 else 1, len(ts)):   # skip duplicate boundary sample
-            arm.q = q[k]
-            log["t"].append(t_offset + ts[k])
-            log["q"].append(q[k])
-            log["qd"].append(qd[k])
-            log["tau"].append(arm.inverse_dynamics(q[k], qd[k], qdd[k]))
-            log["cog"].append(arm.center_of_gravity(q[k])[0])
-            log["cog_arm"].append(arm.center_of_gravity(q[k], include_base=False)[0])
-            log["held"].append(arm.payload is not None)
-            log["obj"].append(arm.forward_kinematics(q[k]) if arm.payload else obj_xy.copy())
-
-        arm.q = q_goal
-        t_offset += T
-        action = wp.get("action")
-        if action == "grab":
-            arm.grab(wp["payload"])
-            print(f"t = {t_offset:5.2f} s  gripper CLOSED on '{wp['payload'].name}' "
-                  f"({wp['payload'].mass * 1000:.0f} g)")
-        elif action == "release":
-            obj_xy = arm.forward_kinematics()
-            dropped = arm.release()
-            print(f"t = {t_offset:5.2f} s  gripper OPENED, released '{dropped.name}'")
-
-    return {k: np.array(v) for k, v in log.items()}
-
-
-def check_servos(arm, log, torque_fraction=0.6):
-    """Compare peak torque and speed against servo specs. Keeping peak torque
-    under ~50-60% of stall avoids overheating, stalling and jitter."""
-    print("\n=== Servo check over the whole task ===")
-    ok = True
-    for j, servo in enumerate((arm.shoulder, arm.elbow)):
-        peak_tau = np.abs(log["tau"][:, j]).max()
-        peak_spd = np.abs(log["qd"][:, j]).max()
-        allowed = torque_fraction * servo.stall_torque
-        t_ok, s_ok = peak_tau <= allowed, peak_spd <= servo.max_speed
-        ok &= t_ok and s_ok
-        print(f"  {servo.name:22s} peak torque {peak_tau:.3f} N*m ({peak_tau * NM_TO_KGCM:5.2f} kg*cm)"
-              f" / allowed {allowed:.3f} N*m -> {'OK' if t_ok else 'TOO HIGH'}")
-        print(f"  {'':22s} peak speed  {np.degrees(peak_spd):6.1f} deg/s"
-              f" / max {np.degrees(servo.max_speed):6.1f} deg/s -> {'OK' if s_ok else 'TOO FAST'}")
-    if arm.base_half_width is not None:
-        worst = np.abs(log["cog"][:, 0]).max()
-        stable = worst <= arm.base_half_width
-        ok &= stable
-        print(f"  base tipping: worst COG x = {worst:.4f} m vs half-width "
-              f"{arm.base_half_width:.4f} m -> {'OK' if stable else 'WILL TIP'}")
-    print("  RESULT:", "all good" if ok else "change servos, slow the moves, or lighten the load")
-    return ok
-
-
-def animate(arm, log, save_path=None):
-    t, q, tau = log["t"], log["q"], log["tau"]
-    cog, cog_arm, obj, held = log["cog"], log["cog_arm"], log["obj"], log["held"]
-    dt = t[1] - t[0]
-    reach = arm.link1.length + arm.tool_length
-    hw = arm.base_half_width or 0.04
-    table_y = -0.04
-
-    fig = plt.figure(figsize=(13, 6))
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.2, 1])
-    ax = fig.add_subplot(gs[:, 0])
-    ax_tau = fig.add_subplot(gs[0, 1])
-    ax_cog = fig.add_subplot(gs[1, 1], sharex=ax_tau)
-
-    ax.set_xlim(-reach * 1.15, reach * 1.15)
-    ax.set_ylim(table_y - 0.03, reach * 1.15)
-    ax.set_aspect("equal")
-    ax.grid(alpha=0.3)
-    ax.set_title("2-link arm: motion and center of gravity")
-    ax.add_patch(plt.Rectangle((-hw, table_y), 2 * hw, -table_y, color="0.65"))
-    ax.axhline(table_y, color="0.3", lw=1)
-
-    arm_line, = ax.plot([], [], "o-", lw=6, ms=10, color="tab:blue", solid_capstyle="round")
-    palm_line, = ax.plot([], [], "-", lw=3, color="0.4")
-    jaw_line, = ax.plot([], [], "-", lw=3, color="k")
-    obj_pt, = ax.plot([], [], "s", ms=13, color="tab:orange", label="payload")
-    cog_pt, = ax.plot([], [], "X", ms=13, color="red", label="COG (whole robot)")
-    cog_arm_pt, = ax.plot([], [], "P", ms=11, color="purple", label="COG (moving arm + load)")
-    ax.legend(loc="upper right", fontsize=8)
-    status = ax.text(0.02, 0.97, "", transform=ax.transAxes, va="top", family="monospace", fontsize=9)
-
-    for j, (servo, c) in enumerate(((arm.shoulder, "tab:blue"), (arm.elbow, "tab:green"))):
-        ax_tau.plot(t, tau[:, j], color=c, label=servo.name)
-        ax_tau.axhline(servo.stall_torque * 0.6, color=c, ls="--", lw=0.8)
-        ax_tau.axhline(-servo.stall_torque * 0.6, color=c, ls="--", lw=0.8)
-    ax_tau.set_ylabel("torque [N*m]")
-    ax_tau.set_title("Servo torque (dashed = 60% stall)")
-    ax_tau.legend(fontsize=8)
-    ax_tau.grid(alpha=0.3)
-
-    ax_cog.plot(t, cog[:, 0], color="red", label="whole robot")
-    ax_cog.plot(t, cog_arm[:, 0], color="purple", label="moving arm + load")
-    if arm.base_half_width is not None:
-        ax_cog.axhspan(-hw, hw, color="0.85", label="over base (stable)")
-    ax_cog.set_xlabel("time [s]")
-    ax_cog.set_ylabel("COG x [m]")
-    ax_cog.legend(fontsize=8)
-    ax_cog.grid(alpha=0.3)
-    cursors = [ax_tau.axvline(0, color="k", lw=0.8), ax_cog.axvline(0, color="k", lw=0.8)]
-
-    def update(k):
-        base, elbow, wrist, tool = arm.joint_positions(q[k])
-        arm_line.set_data([base[0], elbow[0], wrist[0]], [base[1], elbow[1], wrist[1]])
-        u = (tool - wrist) / np.linalg.norm(tool - wrist)
-        n = np.array([-u[1], u[0]])
-        gap = 0.010 if held[k] else 0.022
-        palm = tool - 0.025 * u
-        palm_line.set_data([wrist[0], palm[0]], [wrist[1], palm[1]])
-        a1, b1 = palm + gap * n, tool + 0.008 * u + gap * n
-        a2, b2 = palm - gap * n, tool + 0.008 * u - gap * n
-        jaw_line.set_data([palm[0] + gap * n[0], palm[0] - gap * n[0], np.nan, a1[0], b1[0], np.nan, a2[0], b2[0]],
-                          [palm[1] + gap * n[1], palm[1] - gap * n[1], np.nan, a1[1], b1[1], np.nan, a2[1], b2[1]])
-        obj_pt.set_data([obj[k, 0]], [obj[k, 1]])
-        cog_pt.set_data([cog[k, 0]], [cog[k, 1]])
-        cog_arm_pt.set_data([cog_arm[k, 0]], [cog_arm[k, 1]])
-        for c in cursors:
-            c.set_xdata([t[k], t[k]])
-        status.set_text(f"t = {t[k]:5.2f} s\n"
-                        f"q1 = {np.degrees(q[k, 0]):6.1f} deg   q2 = {np.degrees(q[k, 1]):6.1f} deg\n"
-                        f"gripper: {'CLOSED (holding)' if held[k] else 'open'}\n"
-                        f"tau1 = {tau[k, 0]:+.3f}  tau2 = {tau[k, 1]:+.3f} N*m")
-        return arm_line, palm_line, jaw_line, obj_pt, cog_pt, cog_arm_pt, status, *cursors
-
-    anim = FuncAnimation(fig, update, frames=len(t), interval=dt * 1000, blit=False)
-    plt.tight_layout()
-    if save_path:
-        anim.save(save_path, writer="pillow", fps=int(round(1 / dt)))
-    return anim
-
-
-# ----------------------------------------------------------------------------
-# Example: put your own dimensions and datasheet values here
-# ----------------------------------------------------------------------------
-if __name__ == "__main__":
-    arm = TwoLinkArm(
-        link1=Link(length=0.12, mass=0.050),
-        link2=Link(length=0.10, mass=0.040),
-        shoulder=Servo("shoulder (DS3218-type)", mass=0.060, stall_torque=1.9,
-                       max_speed=np.deg2rad(60) / 0.16,
-                       min_angle=0.0, max_angle=np.pi),
-        elbow=Servo("elbow (MG996R-type)", mass=0.055, stall_torque=0.92,
-                    max_speed=np.deg2rad(60) / 0.17,
-                    min_angle=-np.pi / 2, max_angle=np.pi / 2),
-        gripper=Gripper(mass=0.060, com_offset=0.02, grip_offset=0.04),
-        base_mass=0.8,
-        base_half_width=0.06,
-    )
-
-    cup = Payload(mass=0.100, name="cup")
-    home = (0.10, 0.18)
-    pick, place = (0.20, -0.02), (-0.20, 0.03)
-    arm.q = arm.inverse_kinematics(*home)
-
-    # Effect of the payload on COG and holding torque at the pick pose
-    q_pick = arm.inverse_kinematics(*pick)
-    arm.static_report(q_pick, "pick pose, gripper empty")
-    arm.grab(cup)
-    arm.static_report(q_pick, "pick pose, holding the cup")
-    arm.release()
-
-    waypoints = [
-        {"xy": (pick[0], pick[1] + 0.05), "T": 1.5},                       # above object
-        {"xy": pick, "T": 1.0, "action": "grab", "payload": cup},          # descend + close
-        {"xy": (pick[0], pick[1] + 0.05), "T": 1.0},                       # lift
-        {"xy": (place[0], place[1] + 0.05), "T": 2.5},                     # carry over
-        {"xy": place, "T": 1.0, "action": "release"},                      # lower + open
-        {"xy": (place[0], place[1] + 0.05), "T": 1.0},                     # back off
-        {"xy": home, "T": 2.0},                                            # home
+    parts = [
+        (W_SERVO1, (0.0, 0.0)),
+        (w_leg1, leg1_mid),
+        (w_leg2, leg2_mid),
+        (W_SERVO2, elbow),
+        (W_LINK2, link2_cg),
+        (W_GRIPPER, end),
     ]
+    if holding:
+        parts.append((W_PAYLOAD, end))
 
-    print("\n=== Running pick-and-place ===")
-    log = simulate_task(arm, waypoints, dt=0.02)
-    check_servos(arm, log, torque_fraction=0.6)
+    cg_all, w_all = weighted_average(parts)
+    cg_moving, w_moving = weighted_average(parts[1:])
+    return cg_all, w_all, cg_moving, w_moving
 
-    anim = animate(arm, log)   # animate(arm, log, save_path="arm.gif") to save a GIF
+
+def flip(p):
+    """The MATLAB plot draws -y, so the arm hangs downward. Same here."""
+    return (p[0], -p[1])
+
+
+class Controller:
+    def __init__(self, r, theta):
+        self.r = r
+        self.theta = theta
+        self.holding = False
+        self.keys = {"up": False, "down": False, "left": False, "right": False}
+        self.running = True
+
+        self.sport = None
+        if USE_SERIAL:
+            import serial, time
+            self.sport = serial.Serial(ARDUINO_PORT, BAUD, timeout=1)
+            time.sleep(2)
+
+        # Stop matplotlib from using the arrow keys for its own navigation
+        for name in ("keymap.back", "keymap.forward"):
+            plt.rcParams[name] = [k for k in plt.rcParams[name] if k not in ("left", "right")]
+
+        self.fig, self.ax = plt.subplots()
+        self.ax.grid(True)
+        self.ax.set_aspect("equal")
+        self.ax.set_xlim(-25, 25)
+        self.ax.set_ylim(-25, 25)
+        self.arm_line, = self.ax.plot([], [], "-ro", linewidth=1.5)
+        self.cg_marker, = self.ax.plot([], [], "kx", markersize=12, mew=2, label="CG (whole arm)")
+        self.cgm_marker, = self.ax.plot([], [], "b+", markersize=12, mew=2, label="CG (moving parts)")
+        self.ax.legend(loc="lower right", fontsize=8)
+        self.info = self.ax.text(-24, 24, "", va="top", family="monospace", fontsize=8)
+
+        self.fig.canvas.mpl_connect("key_press_event", self.key_press)
+        self.fig.canvas.mpl_connect("key_release_event", self.key_release)
+        self.fig.canvas.mpl_connect("close_event", self.exit_controller)
+
+        # Initial position
+        self.theta1, self.theta2, self.corner, self.elbow, self.end = solve_arm(self.r, self.theta)
+        self.update_display(print_out=False)
+
+        # Runs step() every 0.1 s, like the while loop with pause(0.1)
+        self.timer = self.fig.canvas.new_timer(interval=100)
+        self.timer.add_callback(self.step)
+        self.timer.start()
+
+    def step(self):
+        if not self.running or not any(self.keys.values()):
+            return
+        r_test, theta_test = self.r, self.theta
+        if self.keys["up"]:
+            theta_test = min(math.pi, self.theta + math.radians(0.5))
+        elif self.keys["down"]:
+            theta_test = max(0.0, self.theta - math.radians(0.5))
+        elif self.keys["left"]:
+            r_test = max(R_MIN, self.r - 0.25)
+        elif self.keys["right"]:
+            r_test = min(R_MAX, self.r + 0.25)
+
+        sol = solve_arm(r_test, theta_test)
+        corner_test = sol[2]
+        if corner_test[1] >= 0:     # keep the first link in the upper half (theta1 between 0 and 180)
+            self.r, self.theta = r_test, theta_test
+            self.theta1, self.theta2, self.corner, self.elbow, self.end = sol
+        self.update_display()
+
+    def update_display(self, print_out=True):
+        s1, s2 = (math.degrees(a) for a in servo_angles(self.theta1, self.theta2))
+        if self.sport:
+            self.sport.write(f"{s1:.1f},{s2:.1f}\n".encode())
+
+        cg_all, w_all, cg_mov, w_mov = center_of_gravity(self.corner, self.elbow, self.end, self.holding)
+        cg_all_p, cg_mov_p = flip(cg_all), flip(cg_mov)
+
+        pts = [flip(p) for p in ((0.0, 0.0), self.corner, self.elbow, self.end)]
+        self.arm_line.set_data([p[0] for p in pts], [p[1] for p in pts])
+        self.cg_marker.set_data([cg_all_p[0]], [cg_all_p[1]])
+        self.cgm_marker.set_data([cg_mov_p[0]], [cg_mov_p[1]])
+        self.info.set_text(
+            f"Servo 1 = {s1:6.1f}   Servo 2 = {s2:6.1f}\n"
+            f"Payload: {'HELD' if self.holding else 'none'}\n"
+            f"CG whole  = ({cg_all_p[0]:6.2f}, {cg_all_p[1]:6.2f}) in, W = {w_all:.2f}\n"
+            f"CG moving = ({cg_mov_p[0]:6.2f}, {cg_mov_p[1]:6.2f}) in, W = {w_mov:.2f}")
+        self.fig.canvas.draw_idle()
+
+        if print_out:
+            print(f"Theta1 = {math.degrees(self.theta1):.1f}\nTheta 2 = {math.degrees(self.theta2):.1f}\n"
+                  f"Theta = {math.degrees(self.theta):.1f}\n"
+                  f"CG whole  = ({cg_all_p[0]:.2f}, {cg_all_p[1]:.2f}) in\n"
+                  f"CG moving = ({cg_mov_p[0]:.2f}, {cg_mov_p[1]:.2f}) in\n")
+
+    def key_press(self, event):
+        if event.key in self.keys:
+            self.keys[event.key] = True
+        elif event.key == " ":
+            self.holding = not self.holding
+            print("Payload picked up\n" if self.holding else "Payload released\n")
+            self.update_display(print_out=False)
+        elif event.key == "escape":
+            plt.close(self.fig)
+
+    def key_release(self, event):
+        if event.key in self.keys:
+            self.keys[event.key] = False
+
+    def exit_controller(self, event=None):
+        self.running = False
+        self.timer.stop()
+        if self.sport:
+            self.sport.close()
+
+
+if __name__ == "__main__":
+    # Initial inputs from startup
+    r0 = math.sqrt(L1 ** 2 + (L2 + L3) ** 2)
+    theta0 = math.radians(math.ceil(math.degrees(math.asin(L1 / r0))))
+    controller = Controller(r0, theta0)
     plt.show()
