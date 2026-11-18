@@ -35,12 +35,12 @@ VEHICLE = VehicleConfig(  # All of the sub's settings in one bundle; fly.py and 
         joint_speed_dps=45.0,              # Servos move at about 45 degrees per second
     ),                                      # (end of the arm)
     control=ControlConfig(translation_gain=0.6, loop_hz=50.0),  # Keys push at 60%; commands sent 50 times a second
-    link=LinkConfig(connection="tcp:blueos.local:5777", source_system=255),  # Reach ArduSub through BlueOS over the tether
+    link=LinkConfig(connection="tcp:192.168.2.2:5777", source_system=255),  # Reach ArduSub through BlueOS over the tether
     # Live cameras: BlueOS > Video Streams, one RTSP stream per camera named "front" / "down".
     # For desk testing with the Mac's own webcam use front="0".
     cameras=CameraConfig(  # The two cameras
-        front="rtsp://blueos.local:8554/front",  # Front camera stream
-        down="rtsp://blueos.local:8554/down",    # Down camera stream
+        front="rtsp://192.168.2.2:8554/front",
+        down="rtsp://192.168.2.2:8554/down",
         front_rotate=0, down_rotate=0,          # rotate the down image so forward = up
         front_mirror=False, down_mirror=False,  # No left-right flipping
         rtsp_transport="tcp", max_width=1280,   # Reliable connection; shrink anything wider than 1280 pixels

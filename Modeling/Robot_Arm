@@ -85,9 +85,8 @@ def weighted_average(parts):
 
 
 def center_of_gravity(corner, elbow, end, holding):
-    """CG of the whole arm and of the moving parts only (everything except servo 1).
-    The bracket's weight is split between its two legs in proportion to their lengths,
-    with each leg's share at that leg's midpoint."""
+    """CG of the entire arm and moving parts."""
+    
     w_leg1 = W_LINK1 * L1 / (L1 + L2)
     w_leg2 = W_LINK1 * L2 / (L1 + L2)
     leg1_mid = (corner[0] / 2, corner[1] / 2)
