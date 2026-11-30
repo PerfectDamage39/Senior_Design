@@ -1,0 +1,6 @@
+numpy
+matplotlib
+pymavlink
+pygame-ce
+opencv-python
+pytest
